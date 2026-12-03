@@ -1,6 +1,6 @@
 # Duo Dent
 
-Plataforma web para gestionar las citas y la atención odontológica de la clínica Duo Dent, en La Paz. La API usa NestJS y Prisma, el portal usa Next.js y los datos se almacenan en PostgreSQL.
+Plataforma web para gestionar las citas y la atención odontológica de la clínica Duo Dent. La API usa NestJS y Prisma, el portal usa Next.js y los datos se almacenan en PostgreSQL.
 
 | Rol | Funciones |
 | --- | --- |
@@ -129,9 +129,3 @@ dent.example.com {
     reverse_proxy 127.0.0.1:3001
 }
 ```
-
-Comprueba la configuración con `caddy validate --config Caddyfile` e inicia el proxy con `caddy run --config Caddyfile`. Para mantener el servicio disponible después de cerrar la terminal, configura el proxy y los dos procesos de Node bajo el supervisor de tu sistema, con arranque automático y reinicio ante fallos. Usa las carpetas `backend` y `frontend` como sus directorios de trabajo. Después de desplegar, verifica `https://dent.example.com/login` y prueba el inicio de sesión con cuentas autorizadas para esa base. Si migras una instalación, respalda PostgreSQL y `backend/uploads`, donde el sistema guarda recursos cargados desde el portal.
-
-## Por qué usar `npm.cmd` en PowerShell
-
-En Windows, Node instala `npm.ps1` y `npm.cmd`. Al escribir `npm`, PowerShell puede elegir `npm.ps1`. Si la política de esa terminal bloquea scripts PowerShell, `npm.cmd` llama explícitamente al lanzador de Windows del mismo npm. Puedes comprobar qué elige tu terminal con `Get-Command npm` y ver tu política con `Get-ExecutionPolicy -List`. `run start:dev` ejecuta `nest start --watch`, que recompila y reinicia el backend cuando guardas cambios. [Precedencia de comandos en PowerShell](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_command_precedence)
