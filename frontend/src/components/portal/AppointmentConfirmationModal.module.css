@@ -1,0 +1,37 @@
+.printRoot {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A4;
+    margin: 14mm;
+  }
+  :global(body):has(.printRoot) > :not(.printRoot) {
+    display: none !important;
+  }
+  :global(html):has(.printRoot),
+  :global(body):has(.printRoot) {
+    height: auto !important;
+    overflow: visible !important;
+    background: white !important;
+  }
+  .printRoot {
+    display: block !important;
+    color: #0f172a;
+    background: white;
+    font:
+      11pt/1.45 Arial,
+      sans-serif;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  .printRoot section,
+  .printRoot header,
+  .printRoot footer {
+    break-inside: avoid;
+  }
+  .printRoot dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

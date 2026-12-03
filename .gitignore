@@ -1,0 +1,62 @@
+# Dependencias y compilaciones
+node_modules/
+.next/
+out/
+dist/
+build/
+coverage/
+generated/prisma/
+next-env.d.ts
+*.tsbuildinfo
+
+# Entornos y caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.cache/
+.swc/
+.turbo/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.eslintcache
+.vercel/
+.playwright-mcp/
+playwright-report/
+test-results/
+
+# Secretos y datos locales
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+cookies.txt
+uploads/
+
+# Temporales y registros
+tmp/
+*.tmp
+*.bak
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# Estado local del editor y del sistema operativo
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Instrucciones que Next genera al arrancar el servidor de desarrollo
+/frontend/AGENTS.md

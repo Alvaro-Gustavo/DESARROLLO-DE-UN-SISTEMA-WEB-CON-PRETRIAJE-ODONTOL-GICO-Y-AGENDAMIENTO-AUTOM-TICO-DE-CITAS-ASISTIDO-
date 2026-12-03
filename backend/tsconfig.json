@@ -1,0 +1,40 @@
+{
+  "compilerOptions": {
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "declaration": true,
+    "removeComments": true,
+    "emitDecoratorMetadata": true,
+    "experimentalDecorators": true,
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
+    "target": "ES2023",
+    "sourceMap": true,
+    "outDir": "./dist",
+    "baseUrl": "./",
+    // incremental: false a proposito. nest-cli.json usa deleteOutDir: true, que
+    // vacia dist/ antes de compilar. Con incremental activo, el .tsbuildinfo
+    // sobrevive a ese borrado, TypeScript concluye que no hay nada que hacer y
+    // NO emite: `nest build` termina con exit 0 y dist/ queda vacio.
+    // Un build que dice haber funcionado sin producir salida es peor que uno
+    // que falla, asi que se sacrifica la velocidad incremental.
+    "incremental": false,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+
+    "strict": true,
+    "strictNullChecks": true,
+    "strictBindCallApply": true,
+    "strictFunctionTypes": true,
+    "noImplicitAny": true,
+    "noImplicitThis": true,
+    "alwaysStrict": true,
+    "useUnknownInCatchVariables": true,
+
+    "strictPropertyInitialization": false,
+    "noFallthroughCasesInSwitch": true,
+    "types": ["node", "jest"]
+  },
+  "include": ["src/**/*", "test/**/*"],
+  "exclude": ["node_modules", "dist"]
+}

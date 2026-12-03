@@ -1,0 +1,38 @@
+{
+  "compilerOptions": {
+    // ES2020 y no el ES2017 que trae create-next-app: los literales BigInt
+    // (100n) no existen por debajo de ES2020, y son lo que permite sumar
+    // importes en centavos enteros sin pasar por coma flotante. Bajarlo nos
+    // devolveria al redondeo IEEE 754 que el sistema evita de extremo a extremo.
+    "target": "ES2020",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "incremental": true,
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts",
+    "**/*.mts"
+  ],
+  "exclude": ["node_modules"]
+}

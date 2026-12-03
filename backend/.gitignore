@@ -1,0 +1,36 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Secretos: nunca se versionan
+.env
+.env.*
+!.env.example
+
+# Prisma
+prisma/*.db
+
+/generated/prisma
+
+# Artefactos de pruebas manuales contra la API local
+# (cookies.txt lo genera `curl -c` al probar el flujo de login/refresh).
+cookies.txt
+
+# Logs de ejecucion local
+*.log
+
+# Imagenes subidas por recepcion desde el gestor de contenidos del portal.
+#
+# NO SE VERSIONAN: son contenido de la clinica, no codigo, y cada instalacion
+# tiene las suyas. Versionarlas haria crecer el repositorio con binarios que
+# nadie revisa en un diff.
+#
+# EL PRECIO, declarado aqui porque es donde se busca: un respaldo completo son
+# DOS cosas, el `pg_dump` y esta carpeta. Restaurar solo la base deja las rutas
+# de `servicios_portal.imagen_url` apuntando a archivos que no existen. El portal
+# lo tolera —la tarjeta se pinta sin foto— pero hay que saberlo.
+uploads/
+
+# Copia de publicacion con su propio repositorio Git
+/repositorio-publicacion/

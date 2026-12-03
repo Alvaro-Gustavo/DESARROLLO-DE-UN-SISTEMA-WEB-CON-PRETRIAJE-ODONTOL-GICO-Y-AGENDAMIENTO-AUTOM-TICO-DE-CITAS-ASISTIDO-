@@ -1,0 +1,1220 @@
+// ============================================================================
+// DUODENT · schema.prisma
+// ----------------------------------------------------------------------------
+// Transcrito MANUALMENTE desde duodent_v1.sql, el DDL auditado y validado el
+// 2026-09-15 contra PostgreSQL 17.7 (9/9 casos de prueba).
+//
+// NO se genero con `prisma db pull`. Motivo: db pull omite o representa mal los
+// objetos que Prisma no modela (EXCLUDE constraints, triggers, indices
+// parciales sobre expresiones), y una `prisma migrate dev` posterior podria
+// borrarlos en silencio.
+//
+// LA FUENTE DE VERDAD DE ESTE ESQUEMA ES LA MIGRACION SQL:
+//   prisma/migrations/20260915000000_init_duodent/migration.sql
+//
+// Objetos que este archivo NO puede expresar y viven solo en esa migracion:
+//   1. excl_citas_doctor_sin_solapamiento  (EXCLUDE USING gist, parcial)
+//   2. trg_bloquear_update_ledger          (BEFORE UPDATE OR DELETE, FOR EACH ROW)
+//   3. trg_bloquear_truncate_ledger        (BEFORE TRUNCATE, FOR EACH STATEMENT)
+//   4. chk_* CHECK constraints             (declarados abajo en comentarios)
+//   5. idx_refresh_tokens_usuario          (indice parcial WHERE revocado = false)
+//   6. idx_transacciones_corrige           (indice parcial WHERE ... IS NOT NULL)
+//   7. uq_notificaciones_recordatorio_por_cita (unico parcial, en la migracion
+//      20261012090000_recordatorios_de_cita)
+//
+// AVISO OPERATIVO: no ejecutar `prisma migrate dev` contra una base que ya
+// tenga estos objetos sin `--create-only` y revision manual del .sql generado.
+// Prisma detecta los objetos que no entiende como "drift" y puede proponer un
+// reset. En despliegue usar siempre `prisma migrate deploy`.
+// ============================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgcrypto, citext, btree_gist]
+}
+
+// ---------- ENUMS ----------
+
+enum RolUsuario {
+  SUPERADMIN
+  RECEPCIONISTA
+  ODONTOLOGO
+  PACIENTE
+
+  @@map("rol_usuario")
+}
+
+/// El orden replica el del enum `estado_cita` de la base, que es su orden de
+/// comparacion. RESERVADA va PRIMERO y EXPIRADA al final porque asi se
+/// insertaron (BEFORE 'AGENDADA' / AFTER 'NO_ASISTIO') en la migracion
+/// 20261005120000_vocabularios_reserva.
+enum EstadoCita {
+  /// RN-05: el paciente tomo el hueco y el adelanto del 30% esta pendiente de
+  /// verificacion. OCUPA la franja — si no la ocupara, la retencion no
+  /// retendria nada.
+  RESERVADA
+  AGENDADA
+  CONFIRMADA
+  CHECKIN
+  EN_ATENCION
+  COMPLETADA
+  CANCELADA
+  NO_ASISTIO
+  /// RN-05: la retencion vencio sin pago y la franja se libero. Terminal y
+  /// distinto de CANCELADA: aquella es una decision, este un abandono, y
+  /// separarlos es lo que permite medir cuantas reservas se pierden por falta
+  /// de pago. Exento del EXCLUDE, como CANCELADA.
+  EXPIRADA
+
+  @@map("estado_cita")
+}
+
+/// Dias de la semana laboral (RN-02). Enum y no entero: un `2` no dice si
+/// cuenta desde el domingo o desde el lunes, y esa ambiguedad se resuelve mal
+/// una vez y queda mal para siempre.
+enum DiaSemana {
+  LUNES
+  MARTES
+  MIERCOLES
+  JUEVES
+  VIERNES
+  SABADO
+  DOMINGO
+
+  @@map("dia_semana")
+}
+
+enum EstadoSolicitudReprogramacion {
+  PENDIENTE
+  APROBADA
+  RECHAZADA
+
+  @@map("estado_solicitud_reprogramacion")
+}
+
+/// RN-16: el tipo es lo UNICO que determina el contenido del correo. Las
+/// plantillas viven en la aplicacion y la tabla no tiene columna de cuerpo,
+/// de modo que enviar un diagnostico por correo no esta prohibido: es
+/// inexpresable. Ver la nota del modelo Notificacion.
+enum TipoNotificacion {
+  RESERVA_REGISTRADA
+  /// Al odontologo titular: un paciente pidio mover su cita (2026-10-11).
+  REPROGRAMACION_SOLICITADA
+  RESERVA_POR_VENCER
+  RESERVA_EXPIRADA
+  PAGO_CONFIRMADO
+  RECORDATORIO_CITA
+  REPROGRAMACION_APLICADA
+  REPROGRAMACION_RECHAZADA
+  CITA_CANCELADA_CONSULTORIO
+  REEMBOLSO_EJECUTADO
+  INFORME_DISPONIBLE
+
+  @@map("tipo_notificacion")
+}
+
+enum EstadoNotificacion {
+  PENDIENTE
+  ENVIADA
+  FALLIDA
+
+  @@map("estado_notificacion")
+}
+
+enum EstadoAutorizacionReembolso {
+  PENDIENTE
+  AUTORIZADA
+  DENEGADA
+  EJECUTADA
+
+  @@map("estado_autorizacion_reembolso")
+}
+
+enum EstadoPiezaDental {
+  SANA
+  CARIES
+  OBTURADA
+  AUSENTE
+  CORONA
+  ENDODONCIA
+  EXTRACCION_INDICADA
+
+  @@map("estado_pieza_dental")
+}
+
+enum TipoMovimientoFinanciero {
+  CARGO
+  PAGO
+  AJUSTE
+  REEMBOLSO
+
+  @@map("tipo_movimiento_financiero")
+}
+
+/// Salida del triaje-orquestador (Modulo 6, funcion 1). Vocabulario CERRADO a
+/// proposito: ver la nota del modelo TriajeSesion.
+enum UrgenciaTriaje {
+  BAJA
+  MEDIA
+  ALTA
+
+  @@map("urgencia_triaje")
+}
+
+/// Catalogo CERRADO de especialidades. Vocabulario UNICO compartido por los dos
+/// lados de la relacion: la que ejerce el odontologo (`doctores.especialidad`) y
+/// la que sugiere el triaje (`triaje_sesiones.especialidadSugerida`).
+///
+/// Nacio como `especialidad_sugerida`, solo para la salida del clasificador,
+/// mientras `doctores.especialidad` seguia siendo VARCHAR(100) libre. RN-25
+/// cerro esa decision pendiente y la migracion 20261005120000 renombro el tipo:
+/// como ahora sirve a ambos lados, nombra la cosa y no el rol.
+///
+/// Un solo tipo y no dos gemelos a proposito. Dos enums paralelos divergirian en
+/// la primera especialidad anadida a uno y no al otro, y entonces el triaje
+/// sugeriria una especialidad que ningun profesional declara.
+enum EspecialidadOdontologica {
+  ODONTOLOGIA_GENERAL
+  ENDODONCIA
+  PERIODONCIA
+  ORTODONCIA
+  CIRUGIA_ORAL
+  ODONTOPEDIATRIA
+  PROTESIS
+  ESTETICA_DENTAL
+
+  @@map("especialidad_odontologica")
+}
+
+enum EstadoPresupuesto {
+  BORRADOR
+  ENVIADO
+  ACEPTADO
+  RECHAZADO
+  VENCIDO
+
+  @@map("estado_presupuesto")
+}
+
+// ---------- IDENTIDAD ----------
+
+/// CHECK chk_password_hash_formato: password_hash LIKE '$argon2id$%'
+model Usuario {
+  id               String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email            String     @unique @db.Citext
+  identidadFacebook String?   @unique @map("identidad_facebook")
+  passwordHash     String     @map("password_hash")
+  googleSubject    String?    @unique @map("google_subject")
+  rol              RolUsuario
+  activo           Boolean    @default(true)
+  /// MFA por TOTP (RFC 6238). CHECK chk_mfa_activo_con_secreto: no puede estar
+  /// activo sin secreto. Era `mfa_habilitado`, una columna que nada leia ni
+  /// escribia; se renombro al darle uso (migracion 20261012120000).
+  mfaActivo        Boolean    @default(false) @map("mfa_activo")
+  /// Secreto TOTP CIFRADO con AES-256-GCM (la misma clave maestra que las
+  /// fichas), en base64. Nunca en claro: quien lea la tabla no debe poder
+  /// generar codigos. Existe sin `mfaActivo` mientras el alta esta a medias.
+  mfaSecret        String?    @map("mfa_secret")
+  /// Codigo legado. Se conserva hasta el primer consumo registrado por paso.
+  mfaUltimoCodigo  String?    @map("mfa_ultimo_codigo") @db.VarChar(6)
+  /// Mayor paso TOTP consumido para el secreto vigente.
+  mfaUltimoPaso    Int?       @map("mfa_ultimo_paso")
+  intentosFallidos Int        @default(0) @map("intentos_fallidos") @db.SmallInt
+  bloqueadoHasta   DateTime?  @map("bloqueado_hasta") @db.Timestamptz(6)
+  creadoEn         DateTime   @default(now()) @map("creado_en") @db.Timestamptz(6)
+  actualizadoEn    DateTime   @default(now()) @map("actualizado_en") @db.Timestamptz(6)
+
+  doctor        Doctor?
+  recepcionista Recepcionista?
+  paciente      Paciente?
+  citasCreadas  Cita[]                  @relation("CitaCreadaPor")
+  transacciones TransaccionFinanciera[] @relation("TransaccionRegistradaPor")
+  refreshTokens RefreshToken[]
+  sesiones      Sesion[]
+  codigosRecuperacion CodigoRecuperacion[]
+
+  /// RN-19: pacientes a su cargo. Un tutor tiene varios; un adulto se tiene a
+  /// si mismo. Es la relacion por la que RN-21 resuelve el destinatario de
+  /// cada notificacion.
+  pacientesACargo             Paciente[]                @relation("ResponsableDePaciente")
+  excepcionesRegistradas      ExcepcionHorario[]        @relation("ExcepcionRegistradaPor")
+  reprogramacionesSolicitadas SolicitudReprogramacion[] @relation("ReprogramacionSolicitadaPor")
+  reprogramacionesResueltas   SolicitudReprogramacion[] @relation("ReprogramacionResueltaPor")
+  notificacionesRecibidas     Notificacion[]            @relation("NotificacionDestinatario")
+  avisosEnApp                 AvisoEnApp[]
+  clavesIdempotencia          ClaveIdempotencia[]
+  reembolsosSolicitados       AutorizacionReembolso[]   @relation("ReembolsoSolicitadoPor")
+  reembolsosAutorizados       AutorizacionReembolso[]   @relation("ReembolsoAutorizadoPor")
+  reembolsosEjecutados        AutorizacionReembolso[]   @relation("ReembolsoEjecutadoPor")
+
+  // Sin relacion inversa hacia AuditoriaLog: la clave foranea se retiro en la
+  // migracion 20260918120000_auditoria_append_only. El motivo esta documentado
+  // en el modelo AuditoriaLog.
+
+  @@map("usuarios")
+}
+
+// ---------- PERFILES (1:0..1 con usuarios) ----------
+
+model Doctor {
+  id        String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  usuarioId String @unique @map("usuario_id") @db.Uuid
+
+  /// RN-25: catalogo cerrado desde la migracion 20261005120100. Era
+  /// VARCHAR(100) libre, y mientras lo fue un filtro por especialidad devolvia
+  /// resultados incompletos por diferencias de escritura —'Endodoncia' frente a
+  /// 'endodoncia'—, de modo que el paciente concluia que no habia profesional
+  /// disponible. Mismo tipo que `TriajeSesion.especialidadSugerida`.
+  especialidad EspecialidadOdontologica
+
+  numeroColegiatura String   @unique @map("numero_colegiatura") @db.VarChar(50)
+  creadoEn          DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  /// Perfil publico (directorio «Nuestro equipo»), editado por el propio
+  /// doctor desde su CMS. Las tres nullable; CHECK de no-vacio y, para la foto,
+  /// chk_doctor_foto_es_local ('/uploads/doctores/%'). Migracion 20261009180000.
+  nombrePublico    String? @map("nombre_publico") @db.VarChar(120)
+  descripcionCorta String? @map("descripcion_corta") @db.VarChar(280)
+  fotoUrl          String? @map("foto_url") @db.VarChar(300)
+
+  usuario            Usuario            @relation(fields: [usuarioId], references: [id], onDelete: Restrict)
+  tiposTratamiento   TipoTratamiento[]
+  citas              Cita[]
+  fichasClinicas     FichaClinica[]
+  presupuestos       Presupuesto[]
+  horariosLaborales  HorarioLaboral[]
+  excepcionesHorario ExcepcionHorario[]
+
+  @@index([especialidad], map: "idx_doctores_especialidad")
+  @@map("doctores")
+}
+
+model Recepcionista {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  usuarioId String   @unique @map("usuario_id") @db.Uuid
+  creadoEn  DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  usuario Usuario @relation(fields: [usuarioId], references: [id], onDelete: Restrict)
+
+  @@map("recepcionistas")
+}
+
+/// CHECK chk_fecha_nacimiento_pasada: fecha_nacimiento < CURRENT_DATE
+/// Habeas Data (Art. 130 CPE Bolivia): el paciente tiene derecho ARCO sobre estos campos.
+model Paciente {
+  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+
+  /// RN-19: ANULABLE desde 20261005120100. Era UNIQUE NOT NULL, un 1:1 estricto
+  /// que hacia IMPOSIBLE registrar a un menor: habria exigido crearle cuenta de
+  /// acceso con su propio correo. Ese era el bloqueo real detras de RN-19.
+  ///
+  /// Sigue siendo UNIQUE y sigue siendo correcto: PostgreSQL admite multiples
+  /// NULL en una columna unica, asi que varios menores sin cuenta conviven sin
+  /// colisionar y un usuario sigue sin poder ser dos pacientes.
+  ///
+  /// RN-22 (mayoria de edad) no necesita nada mas que escribir aqui el usuario
+  /// nuevo. El `id` del paciente NO cambia, de modo que la historia clinica,
+  /// las citas y las transacciones siguen colgando de esta misma fila: no hay
+  /// migracion de historial.
+  usuarioId String? @unique @map("usuario_id") @db.Uuid
+
+  /// RN-19/RN-21: responsable de pago y destinatario de TODA notificacion. En un
+  /// adulto con cuenta coincide con `usuarioId`; en un menor con cuenta es el
+  /// tutor. Solo el registro presencial sin cuenta admite responsable nulo;
+  /// recepción gestiona su pago y contacto sin crear un usuario web.
+  responsableUsuarioId String? @map("responsable_usuario_id") @db.Uuid
+  registroPresencial Boolean @default(false) @map("registro_presencial")
+
+  nombreCompleto   String   @map("nombre_completo") @db.VarChar(200)
+  fechaNacimiento  DateTime @map("fecha_nacimiento") @db.Date
+  telefonoContacto String?  @map("telefono_contacto") @db.VarChar(20)
+  creadoEn         DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  usuario        Usuario?                @relation(fields: [usuarioId], references: [id], onDelete: Restrict)
+  responsable    Usuario?                @relation("ResponsableDePaciente", fields: [responsableUsuarioId], references: [id], onDelete: Restrict)
+  citas          Cita[]
+  fichasClinicas FichaClinica[]
+  transacciones  TransaccionFinanciera[]
+  presupuestos   Presupuesto[]
+  reembolsos     AutorizacionReembolso[]
+
+  // Sin relacion inversa hacia TriajeSesion: esa tabla guarda `paciente_id`
+  // sin clave foranea a proposito, para que un registro append-only no vuelva
+  // indeleble al paciente que referencia. Ver el modelo TriajeSesion.
+
+  @@index([responsableUsuarioId], map: "idx_pacientes_responsable")
+  @@map("pacientes")
+}
+
+// ---------- CATALOGO ----------
+
+model TipoTratamiento {
+  id              String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  doctorId        String  @map("doctor_id") @db.Uuid
+  nombre          String  @db.VarChar(150)
+  precioBase      Decimal @map("precio_base") @db.Decimal(10, 2)
+  duracionMinutos Int     @map("duracion_minutos") @db.SmallInt
+  activo          Boolean @default(true)
+  /// Portada de la tarjeta del catalogo. RUTA de este backend, nunca una URL
+  /// externa: CHECK chk_tratamiento_imagen_es_local exige '/uploads/tratamientos/'
+  /// (migracion 20261009120000). Se guarda la ruta y no el binario, por las
+  /// mismas razones que `ServicioPortal.imagenUrl`. NULL = sin portada.
+  imagenUrl       String? @map("imagen_url") @db.VarChar(300)
+  /// Lo que el paciente lee en el modal «Ver detalles» de la reserva. Opcional:
+  /// un tratamiento se oferta antes de redactarse. CHECK
+  /// chk_tratamiento_descripcion_no_vacia (migracion 20261011120000).
+  descripcion     String? @db.VarChar(1000)
+
+  doctor           Doctor            @relation(fields: [doctorId], references: [id], onDelete: Restrict)
+  citas            Cita[]
+  presupuestoItems PresupuestoItem[]
+
+  @@unique([doctorId, nombre])
+  @@map("tipos_tratamiento")
+}
+
+// ---------- CITAS ----------
+
+/// CHECK chk_rango_horario_valido: fecha_hora_fin > fecha_hora_inicio
+///
+/// EXCLUDE excl_citas_doctor_sin_solapamiento — NO expresable en Prisma.
+/// Definido como SQL crudo en la migracion:
+///
+///   EXCLUDE USING gist (
+///       doctor_id WITH =,
+///       tstzrange(fecha_hora_inicio, fecha_hora_fin, '[)') WITH &&
+///   ) WHERE (estado <> 'CANCELADA')
+///
+/// Al insertar una cita solapada, PostgreSQL devuelve SQLSTATE 23P01
+/// (exclusion_violation). La capa de infraestructura debe traducirlo.
+model Cita {
+  notaRecepcion String? @map("nota_recepcion") @db.VarChar(500)
+  medioPago String? @map("medio_pago") @db.VarChar(10)
+  porcentajePago Int @default(30) @map("porcentaje_pago") @db.SmallInt
+  pagoRevisadoEn DateTime? @map("pago_revisado_en") @db.Timestamptz(6)
+  observacionPago String? @map("observacion_pago") @db.VarChar(500)
+  id                String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  pacienteId        String     @map("paciente_id") @db.Uuid
+  doctorId          String     @map("doctor_id") @db.Uuid
+  tipoTratamientoId String     @map("tipo_tratamiento_id") @db.Uuid
+  fechaHoraInicio   DateTime   @map("fecha_hora_inicio") @db.Timestamptz(6)
+  fechaHoraFin      DateTime   @map("fecha_hora_fin") @db.Timestamptz(6)
+  estado            EstadoCita @default(AGENDADA)
+  creadoPor         String     @map("creado_por") @db.Uuid
+  creadoEn          DateTime   @default(now()) @map("creado_en") @db.Timestamptz(6)
+  /// Sesion de triaje que origino la cita, si la hubo. El vinculo vive aqui y
+  /// no en `triaje_sesiones` para que la prediccion siga siendo inmutable: se
+  /// establece al INSERTAR la cita, no actualizando el triaje. NULL significa
+  /// "no hubo triaje", no un dato ausente.
+  triajeSesionId    String?    @map("triaje_sesion_id") @db.Uuid
+
+  /// RN-05: hasta cuando se retiene la franja sin pago confirmado. 24 horas, o
+  /// hasta 2 horas antes del inicio, lo que ocurra primero.
+  ///
+  /// CHECK chk_reservada_con_vencimiento: una cita RESERVADA la exige. Una
+  /// retencion sin vencimiento es perpetua — el barrido que libera huecos no la
+  /// encontraria nunca y la franja quedaria bloqueada sin que nadie la pagara.
+  ///
+  /// NO se limpia al confirmarse el pago: deja constancia de hasta cuando
+  /// estuvo retenida, que es el dato con el que se calibra el plazo.
+  reservaExpiraEn DateTime? @map("reserva_expira_en") @db.Timestamptz(6)
+
+  /// Importes fijados al verificar el adelanto, independientes del catálogo futuro.
+  precioConfirmado   Decimal?  @map("precio_confirmado") @db.Decimal(10, 2)
+  adelantoConfirmado Decimal?  @map("adelanto_confirmado") @db.Decimal(10, 2)
+  pagoConfirmadoEn  DateTime? @map("pago_confirmado_en") @db.Timestamptz(6)
+
+  /// RN-13: maximo dos. CHECK chk_limite_reprogramaciones lo impone en el
+  /// motor, no solo en el caso de uso: es la unica barrera frente a mover una
+  /// cita indefinidamente conservando el mismo adelanto.
+  vecesReprogramada Int @default(0) @map("veces_reprogramada") @db.SmallInt
+
+  /// RN-13: cita de la que esta procede por reprogramacion. Permite seguir el
+  /// traslado del adelanto por la cadena completa sin recalcularlo.
+  citaOrigenId String? @map("cita_origen_id") @db.Uuid
+
+  /// RN-09: cancelar con menos de 24 horas computa como inasistencia a efectos
+  /// del contador de RN-08, aunque el primer caso siga siendo reembolsable. Se
+  /// marca aqui porque el estado CANCELADA no distingue a tiempo de tarde.
+  cancelacionTardia Boolean @default(false) @map("cancelacion_tardia")
+
+  paciente         Paciente                @relation(fields: [pacienteId], references: [id], onDelete: Restrict)
+  doctor           Doctor                  @relation(fields: [doctorId], references: [id], onDelete: Restrict)
+  tipoTratamiento  TipoTratamiento         @relation(fields: [tipoTratamientoId], references: [id], onDelete: Restrict)
+  creador          Usuario                 @relation("CitaCreadaPor", fields: [creadoPor], references: [id], onDelete: Restrict)
+  triajeSesion     TriajeSesion?           @relation(fields: [triajeSesionId], references: [id], onDelete: Restrict)
+  citaOrigen       Cita?                   @relation("ReprogramadaDe", fields: [citaOrigenId], references: [id], onDelete: Restrict)
+  reprogramaciones Cita[]                  @relation("ReprogramadaDe")
+  fichasClinicas   FichaClinica[]
+  transacciones    TransaccionFinanciera[]
+  notificaciones   Notificacion[]
+  reembolsos       AutorizacionReembolso[]
+
+  solicitudesReprogramacion SolicitudReprogramacion[] @relation("SolicitudSobreCita")
+  solicitudesQueLaCrearon   SolicitudReprogramacion[] @relation("SolicitudProduceCita")
+
+  /// `idx_citas_triaje` es PARCIAL (WHERE triaje_sesion_id IS NOT NULL) y vive
+  /// solo en la migracion SQL, como el resto de indices parciales del esquema.
+  @@index([doctorId, fechaHoraInicio], map: "idx_citas_doctor_fecha")
+  @@index([pacienteId, fechaHoraInicio], map: "idx_citas_paciente_fecha")
+  @@map("citas")
+}
+
+// ---------- FICHAS CLINICAS ----------
+
+/// Dato de categoria especial (salud). Acceso EXCLUSIVO al doctor_id asignado
+/// + SuperAdmin en modo auditoria. Cifrado AES-256-GCM en capa de aplicacion,
+/// no pgcrypto nativo, para mantener la clave fuera de la base comprometida.
+///
+/// LEDGER CLINICO APPEND-ONLY. Una ficha es el testimonio de un acto medico
+/// fechado y firmado: un UPDATE sobre el diagnostico no corrige un dato,
+/// reescribe lo que consta que ese profesional afirmo ese dia. Dos triggers de
+/// la migracion 20260916120000_ledger_clinico lo impiden a nivel de motor:
+///
+///   trg_bloquear_mutacion_fichas  BEFORE UPDATE OR DELETE  FOR EACH ROW
+///   trg_bloquear_truncate_fichas  BEFORE TRUNCATE          FOR EACH STATEMENT
+///
+/// `citaId` es nullable y NO unique a proposito: varias fichas por cita son
+/// correctas —una correccion es una ficha nueva—, y una ficha sin cita cubre la
+/// atencion no agendada.
+model FichaClinica {
+  id                 String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  pacienteId         String  @map("paciente_id") @db.Uuid
+  doctorId           String  @map("doctor_id") @db.Uuid
+  citaId             String? @map("cita_id") @db.Uuid
+  diagnosticoCifrado Bytes?  @map("diagnostico_cifrado")
+  notasCifradas      Bytes?  @map("notas_cifradas")
+
+  /// RN-17/RN-18: indicaciones redactadas por el odontologo PARA el paciente
+  /// —que tomar, que evitar, cuando volver—, separadas del diagnostico, que
+  /// permanece de uso interno.
+  ///
+  /// CIFRADO, como el diagnostico y las notas. Que su destinatario sea el
+  /// paciente no lo vuelve publico: sigue siendo informacion de salud de una
+  /// persona identificada, y el motivo del cifrado en reposo —que una base
+  /// comprometida no entregue contenido clinico— aplica igual.
+  ///
+  /// Columna nueva en una tabla append-only: las fichas anteriores la tienen en
+  /// NULL, y eso significa que esa atencion no emitio indicaciones.
+  indicacionesCifradas Bytes? @map("indicaciones_cifradas")
+
+  creadoEn DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  paciente          Paciente           @relation(fields: [pacienteId], references: [id], onDelete: Restrict)
+  doctor            Doctor             @relation(fields: [doctorId], references: [id], onDelete: Restrict)
+  cita              Cita?              @relation(fields: [citaId], references: [id], onDelete: Restrict)
+  odontogramaPiezas OdontogramaPieza[]
+
+  @@index([doctorId], map: "idx_fichas_doctor")
+  @@index([pacienteId], map: "idx_fichas_paciente")
+  @@map("fichas_clinicas")
+}
+
+/// CHECK chk_numero_pieza_fdi: notacion FDI por cuadrantes (11-18, 21-28, 31-38, 41-48).
+/// NO es un rango continuo 11..48: eso aceptaria 19, 20, 29, 30, 39 y 40, que no
+/// corresponden a ninguna pieza dental. Corregido en la auditoria (hallazgo H-07).
+///
+/// LEDGER CLINICO APPEND-ONLY. No se permite UPDATE, DELETE ni TRUNCATE. Dos
+/// triggers lo garantizan a nivel de motor, definidos como SQL crudo en la
+/// migracion 20260916120000_ledger_clinico porque Prisma no modela triggers:
+///
+///   trg_bloquear_mutacion_odontograma  BEFORE UPDATE OR DELETE  FOR EACH ROW
+///   trg_bloquear_truncate_odontograma  BEFORE TRUNCATE          FOR EACH STATEMENT
+///
+/// Ambos devuelven SQLSTATE 23001 (restrict_violation).
+///
+/// NO lleva @@unique([fichaClinicaId, numeroPieza]) y es deliberado: al no existir
+/// UPDATE, repetir una pieza dentro de una ficha es la forma NORMAL de registrar
+/// su evolucion. El estado vigente es la ultima fila por `registradoEn`.
+model OdontogramaPieza {
+  id             String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  fichaClinicaId String            @map("ficha_clinica_id") @db.Uuid
+  numeroPieza    Int               @map("numero_pieza") @db.SmallInt
+  estadoPieza    EstadoPiezaDental @map("estado_pieza")
+  observacion    String?
+  registradoEn   DateTime          @default(now()) @map("registrado_en") @db.Timestamptz(6)
+
+  fichaClinica FichaClinica @relation(fields: [fichaClinicaId], references: [id], onDelete: Restrict)
+
+  // PostgreSQL NO indexa automaticamente el lado N de una clave foranea (solo
+  // PRIMARY KEY y UNIQUE). Sin este indice, la consulta del odontograma vigente
+  // —que une esta tabla con fichas_clinicas para filtrar por paciente— recorre
+  // la tabla entera de piezas en cada lectura.
+  @@index([fichaClinicaId], map: "idx_odontograma_ficha")
+  @@map("odontograma_piezas")
+}
+
+// ---------- FINANZAS (ledger inmutable) ----------
+
+/// LEDGER INMUTABLE. No se permite UPDATE, DELETE ni TRUNCATE (ASVS V1.2.2).
+/// Dos triggers lo garantizan a nivel de motor, definidos como SQL crudo en la
+/// migracion porque Prisma no modela triggers:
+///
+///   trg_bloquear_update_ledger    BEFORE UPDATE OR DELETE  FOR EACH ROW
+///   trg_bloquear_truncate_ledger  BEFORE TRUNCATE          FOR EACH STATEMENT
+///
+/// El segundo es obligatoriamente FOR EACH STATEMENT: TRUNCATE no opera fila por
+/// fila, asi que no existe OLD que pasar a un trigger FOR EACH ROW.
+/// Ambos devuelven SQLSTATE 23001 (restrict_violation).
+///
+/// CHECK chk_ajuste_referencia_origen: un AJUSTE debe apuntar a lo que corrige.
+model TransaccionFinanciera {
+  id                     String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  pacienteId             String                   @map("paciente_id") @db.Uuid
+  citaId                 String?                  @map("cita_id") @db.Uuid
+  tipoMovimiento         TipoMovimientoFinanciero @map("tipo_movimiento")
+  monto                  Decimal                  @db.Decimal(10, 2)
+  registradoPor          String                   @map("registrado_por") @db.Uuid
+  registradoEn           DateTime                 @default(now()) @map("registrado_en") @db.Timestamptz(6)
+  transaccionCorregidaId String?                  @map("transaccion_corregida_id") @db.Uuid
+
+  paciente             Paciente                @relation(fields: [pacienteId], references: [id], onDelete: Restrict)
+  cita                 Cita?                   @relation(fields: [citaId], references: [id], onDelete: Restrict)
+  registrador          Usuario                 @relation("TransaccionRegistradaPor", fields: [registradoPor], references: [id], onDelete: Restrict)
+  transaccionCorregida TransaccionFinanciera?  @relation("AjusteDe", fields: [transaccionCorregidaId], references: [id], onDelete: Restrict)
+  ajustes              TransaccionFinanciera[] @relation("AjusteDe")
+  reembolsos           AutorizacionReembolso[]
+
+  @@index([pacienteId, registradoEn], map: "idx_transacciones_paciente")
+  @@map("transacciones_financieras")
+}
+
+// ---------- PRESUPUESTOS ----------
+
+/// CHECK chk_vencimiento_posterior_creacion: fecha_vencimiento > creado_en.
+///
+/// El total NO es una columna: se calcula sumando los subtotales de los items.
+/// Almacenarlo abriria la puerta a que discrepara de sus propias lineas.
+model Presupuesto {
+  id         String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  pacienteId String            @map("paciente_id") @db.Uuid
+  doctorId   String            @map("doctor_id") @db.Uuid
+  estado     EstadoPresupuesto @default(BORRADOR)
+  creadoEn   DateTime          @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  /// Se fija al ENVIAR, no al crear: un BORRADOR no se ha ofrecido a nadie y no
+  /// puede caducar. El estado VENCIDO se DERIVA comparando esta columna con la
+  /// hora actual y nunca se escribe en `estado`, para que no pueda quedarse
+  /// obsoleto si fallara el proceso que lo actualizaria.
+  fechaVencimiento DateTime? @map("fecha_vencimiento") @db.Timestamptz(6)
+
+  paciente Paciente          @relation(fields: [pacienteId], references: [id], onDelete: Restrict)
+  doctor   Doctor            @relation(fields: [doctorId], references: [id], onDelete: Restrict)
+  items    PresupuestoItem[]
+
+  @@index([pacienteId, creadoEn(sort: Desc)], map: "idx_presupuestos_paciente")
+  @@map("presupuestos")
+}
+
+model PresupuestoItem {
+  id                String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  presupuestoId     String  @map("presupuesto_id") @db.Uuid
+  tipoTratamientoId String  @map("tipo_tratamiento_id") @db.Uuid
+  cantidad          Int     @db.SmallInt
+  precioUnitario    Decimal @map("precio_unitario") @db.Decimal(10, 2)
+
+  presupuesto     Presupuesto     @relation(fields: [presupuestoId], references: [id], onDelete: Restrict)
+  tipoTratamiento TipoTratamiento @relation(fields: [tipoTratamientoId], references: [id], onDelete: Restrict)
+
+  // PostgreSQL no indexa el lado N de una FK. Sin esto, cargar un presupuesto
+  // con sus items —la unica forma de cargarlo, porque el total se calcula
+  // sumandolos— recorre la tabla entera en cada lectura.
+  @@index([presupuestoId], map: "idx_presupuesto_items_presupuesto")
+  @@map("presupuesto_items")
+}
+
+// ---------- PRE-TRIAJE IA ----------
+
+/// Clasificacion orientativa, NO diagnostica. Soporte de la funcion 1 del
+/// Modulo 6 (triaje-orquestador: sintoma -> especialidad -> agendamiento).
+///
+/// Sustituye a `pretriaje_sesiones` desde 20260918160000_rediseno_triaje. La
+/// decision y sus motivos estan en el ADR del vault
+/// "2026-09-18 - ADR Rediseno de pretriaje_sesiones".
+///
+/// Append-only por trigger (SQLSTATE 23001): una prediccion que se puede
+/// reescribir despues de conocer el resultado no permite evaluar nada. El
+/// vinculo con el desenlace vive en `citas.triajeSesionId` justamente para no
+/// necesitar un UPDATE aqui.
+///
+/// `resumenClasificacion` es SALIDA del clasificador, nunca el texto libre del
+/// paciente. El motivo original se conserva separado y cifrado para su odontólogo.
+model TriajeSesion {
+  id                   String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  /// Anulable: el triaje suele ocurrir antes de que exista ficha de paciente.
+  /// Sin relacion a `Paciente` a proposito — un FK RESTRICT contra una tabla
+  /// append-only vuelve indeleble al paciente referenciado, que es el
+  /// interbloqueo ya documentado en `auditoria_logs`.
+  pacienteId           String?                  @map("paciente_id") @db.Uuid
+  /// Enums cerrados: son la mitigacion de ASVS V13.2.1. Con un VARCHAR libre el
+  /// clasificador podria devolver un diagnostico y la base lo aceptaria; con
+  /// enum, el diagnostico es inexpresable.
+  urgencia             UrgenciaTriaje
+  /// Mismo tipo que `Doctor.especialidad` desde RN-25. Antes de esa unificacion
+  /// no se podia emparejar con el profesional que la atenderia.
+  especialidadSugerida EspecialidadOdontologica @map("especialidad_sugerida")
+  /// Procedencia del resultado. Sin modelo ni version de prompt, resultados de
+  /// versiones distintas se agregan juntos y la metrica pierde sentido.
+  modelo               String                   @db.VarChar(100)
+  versionPrompt        String                   @map("version_prompt") @db.VarChar(50)
+  resumenClasificacion Json                     @map("resumen_clasificacion")
+  descripcionCifrada Bytes? @map("descripcion_cifrada")
+  creadoEn             DateTime                 @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  citas Cita[]
+
+  /// `idx_triaje_paciente_fecha` es PARCIAL (WHERE paciente_id IS NOT NULL).
+  /// Prisma no modela indices parciales: vive solo en la migracion SQL.
+  @@index([especialidadSugerida, creadoEn(sort: Desc)], map: "idx_triaje_especialidad_fecha")
+  @@index([urgencia, creadoEn(sort: Desc)], map: "idx_triaje_urgencia_fecha")
+  @@map("triaje_sesiones")
+}
+
+// ---------- SESIONES / TOKENS ----------
+
+/// idx_refresh_tokens_usuario es un indice PARCIAL (WHERE revocado = false).
+/// Prisma no modela indices parciales: vive solo en la migracion SQL.
+model RefreshToken {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  usuarioId String   @map("usuario_id") @db.Uuid
+  tokenHash String   @unique @map("token_hash")
+  expiraEn  DateTime @map("expira_en") @db.Timestamptz(6)
+  revocado  Boolean  @default(false)
+  creadoEn  DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+  /// Sesion a la que pertenece. La rotacion emite un token NUEVO por renovacion,
+  /// asi que una sesion tiene muchos tokens y todos apuntan a la misma fila.
+  /// NULL solo en los tokens emitidos antes de 20261012120000.
+  sesionId  String?  @map("sesion_id") @db.Uuid
+
+  usuario Usuario @relation(fields: [usuarioId], references: [id], onDelete: Restrict)
+  sesion  Sesion? @relation(fields: [sesionId], references: [id], onDelete: Restrict)
+
+  @@map("refresh_tokens")
+}
+
+enum MetodoAutenticacion {
+  PASSWORD
+  GOOGLE
+  FACEBOOK
+
+  @@map("metodo_autenticacion")
+}
+
+enum MotivoCierreSesion {
+  /// La persona pulso «Cerrar sesion».
+  LOGOUT
+  /// Un SUPERADMIN la cerro desde la administracion de usuarios.
+  REVOCADA_POR_ADMIN
+  /// Se presento un refresh token ya rotado: senal de robo, se cierran todas.
+  REUTILIZACION_DE_TOKEN
+
+  @@map("motivo_cierre_sesion")
+}
+
+/// Un inicio de sesion y su vida hasta que se cierra (control de sesiones).
+///
+/// POR QUE NO OTRA BASE DE DATOS: el seguimiento necesita cruzarse con
+/// `usuarios` y `refresh_tokens` en la misma consulta, y cerrar una sesion debe
+/// revocar sus tokens en la MISMA transaccion. Con dos bases eso seria una
+/// transaccion distribuida, dos copias de seguridad y dos facturas.
+///
+/// Los actos (login, logout, revocacion) van ADEMAS a `auditoria_logs`, que es
+/// inmutable. Esta tabla es el estado vivo: `ultimo_uso` y el cierre cambian.
+///
+/// CHECK chk_cierre_con_motivo: fecha_cierre y motivo son nulos a la vez o no lo
+/// son ninguno. Indice parcial idx_sesiones_abiertas (WHERE fecha_cierre IS
+/// NULL) solo en SQL.
+model Sesion {
+  id          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  usuarioId   String              @map("usuario_id") @db.Uuid
+  fechaInicio DateTime            @default(now()) @map("fecha_inicio") @db.Timestamptz(6)
+  /// IP del cliente segun `X-Forwarded-For` (con `trust proxy`). Dato personal:
+  /// ver la politica de conservacion antes de exportarla.
+  ip          String?             @db.VarChar(45)
+  /// User-Agent recortado a 300 caracteres.
+  navegador   String?             @db.VarChar(300)
+  metodo      MetodoAutenticacion
+  /// Si el acceso paso por el segundo factor.
+  conMfa      Boolean             @default(false) @map("con_mfa")
+  /// Ultima renovacion del access token. Sirve para ver sesiones abandonadas.
+  ultimoUso   DateTime            @default(now()) @map("ultimo_uso") @db.Timestamptz(6)
+  fechaCierre DateTime?           @map("fecha_cierre") @db.Timestamptz(6)
+  motivo      MotivoCierreSesion?
+
+  usuario       Usuario        @relation(fields: [usuarioId], references: [id], onDelete: Restrict)
+  refreshTokens RefreshToken[]
+
+  @@index([usuarioId, fechaInicio(sort: Desc)], map: "idx_sesiones_usuario_inicio")
+  @@map("sesiones")
+}
+
+/// Codigos de recuperacion del MFA: diez por activacion, de un solo uso, para
+/// entrar si se pierde el telefono. Se guarda el SHA-256, nunca el codigo.
+model CodigoRecuperacion {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  usuarioId  String    @map("usuario_id") @db.Uuid
+  codigoHash String    @unique @map("codigo_hash") @db.VarChar(64)
+  /// NULL mientras no se ha usado. Se marca, no se borra: queda constancia.
+  usadoEn    DateTime? @map("usado_en") @db.Timestamptz(6)
+  creadoEn   DateTime  @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  usuario Usuario @relation(fields: [usuarioId], references: [id], onDelete: Restrict)
+
+  @@index([usuarioId], map: "idx_codigos_recuperacion_usuario")
+  @@map("codigos_recuperacion")
+}
+
+// ---------- AUDITORIA ----------
+
+/// Registro append-only de eventos criticos. No debe contener password_hash,
+/// tokens en claro ni contenido clinico textual (ASVS V7.1.4).
+/// Registro append-only de eventos criticos (ASVS V7.1.4). Inmutabilidad impuesta
+/// por trigger desde 20260918120000_auditoria_append_only.
+///
+/// `usuarioId` NO es una clave foranea, y eso es deliberado. La FK original era
+/// ON DELETE RESTRICT, que combinada con el trigger append-only produce un
+/// interbloqueo sin salida: una fila de auditoria vuelve INDELEBLE al usuario que
+/// referencia —RESTRICT impide borrarlo— y la propia fila tampoco se puede
+/// retirar, porque el trigger bloquea el DELETE. ON DELETE SET NULL tampoco sirve:
+/// es un UPDATE sobre auditoria_logs, y el trigger tambien lo rechaza.
+///
+/// La regla general es que un registro de auditoria debe SOBREVIVIR a los
+/// registros que audita. Si la integridad referencial lo impide, es la integridad
+/// referencial la que sobra: el identificador se conserva como dato historico, y
+/// que el usuario ya no exista es informacion, no corrupcion.
+model AuditoriaLog {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  /// UUID del actor. Sin FK a proposito (ver nota del modelo). Nulo cuando el
+  /// evento ocurre sin identidad resuelta, como un login fallido.
+  usuarioId       String?  @map("usuario_id") @db.Uuid
+  accion          String   @db.VarChar(100)
+  recursoAfectado String?  @map("recurso_afectado") @db.VarChar(150)
+  traceId         String   @map("trace_id") @db.Uuid
+  metadata        Json?
+  ocurridoEn      DateTime @default(now()) @map("ocurrido_en") @db.Timestamptz(6)
+
+  @@index([usuarioId, ocurridoEn(sort: Desc)], map: "idx_auditoria_usuario_fecha")
+  @@index([traceId], map: "idx_auditoria_trace_id")
+  @@index([accion, ocurridoEn(sort: Desc)], map: "idx_auditoria_accion_fecha")
+  @@map("auditoria_logs")
+}
+
+// ---------- JORNADA LABORAL ----------
+
+/// Jornada laboral del profesional (RN-02, RF-18). Lunes a viernes 09:00-20:00
+/// con descanso de 12:00 a 13:00; sabados y toda variacion, configurables.
+///
+/// Hasta la migracion 20261005120100 el sistema no tenia NINGUN modelo de
+/// horario: la agenda aceptaba una cita a las tres de la manana de un domingo
+/// porque no existia nada con lo que contrastarla.
+///
+/// MODELO DE BANDAS, no de dia con descanso. Una fila por tramo continuo de
+/// atencion: el martes tipico son dos, 09:00-12:00 y 13:00-20:00. Una fila por
+/// dia con cuatro columnas de hora solo admitiria UN descanso y obligaria a
+/// cambiar el esquema el dia que alguien reserve dos horas para cirugia.
+///
+/// MINUTOS DESDE MEDIANOCHE, no `time`. Un `time` sin zona comparado contra un
+/// `timestamptz` arrastra una conversion implicita en cada consulta de
+/// disponibilidad, que es exactamente donde se cuelan los errores de una hora.
+/// Un entero no se puede interpretar mal: el huso es unico y fijo
+/// (America/La_Paz, RN-02 y RNF-08) y la conversion ocurre una sola vez,
+/// explicita, en la capa que genera la rejilla.
+///
+/// Rango 0..1440 y no 0..1439: 1440 es la medianoche del dia siguiente como
+/// cierre, la unica forma de expresar un turno que termina a las 24:00 con
+/// limite superior exclusivo.
+///
+/// Objetos que Prisma NO expresa y viven solo en la migracion SQL:
+///   excl_horarios_doctor_sin_solapamiento  EXCLUDE USING gist con int4range
+///   chk_banda_horaria_valida               minuto_fin > minuto_inicio
+///   chk_banda_horaria_en_rango             0 <= inicio, fin <= 1440
+///   chk_banda_alineada_a_rejilla           ambos multiplos de 30 (RN-01)
+model HorarioLaboral {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  doctorId  String    @map("doctor_id") @db.Uuid
+  diaSemana DiaSemana @map("dia_semana")
+
+  /// Minutos desde medianoche en America/La_Paz. 540 = 09:00.
+  minutoInicio Int @map("minuto_inicio") @db.SmallInt
+  /// Exclusivo. 1200 = 20:00.
+  minutoFin    Int @map("minuto_fin") @db.SmallInt
+
+  creadoEn DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  doctor Doctor @relation(fields: [doctorId], references: [id], onDelete: Restrict)
+
+  @@index([doctorId, diaSemana], map: "idx_horarios_doctor_dia")
+  @@map("horarios_laborales")
+}
+
+/// Desviaciones de la jornada semanal para una fecha concreta (RN-02).
+///
+/// Cubre los dos sentidos: `disponible = false` cierra (vacaciones, feriado,
+/// congreso) y `disponible = true` abre de forma extraordinaria —el sabado que
+/// si atiende—. Con minutos NULL la excepcion abarca el dia completo; con
+/// minutos, solo ese tramo, que es lo que permite bloquear una tarde sin borrar
+/// la banda semanal y tener que recrearla despues.
+///
+/// Objetos solo en SQL:
+///   chk_excepcion_tramo_completo       los dos minutos van juntos o ninguno
+///   chk_excepcion_tramo_valido         fin > inicio, dentro de 0..1440
+///   chk_excepcion_apertura_con_tramo   una apertura SIN tramo abriria el dia
+///                                      entero y no significa nada util; un
+///                                      cierre sin tramo si es valido. La
+///                                      exigencia es asimetrica a proposito.
+model ExcepcionHorario {
+  id       String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  doctorId String   @map("doctor_id") @db.Uuid
+  fecha    DateTime @db.Date
+
+  /// false cierra, true abre de forma extraordinaria.
+  disponible Boolean
+
+  minutoInicio  Int?     @map("minuto_inicio") @db.SmallInt
+  minutoFin     Int?     @map("minuto_fin") @db.SmallInt
+  motivo        String?  @db.VarChar(200)
+  registradoPor String   @map("registrado_por") @db.Uuid
+  creadoEn      DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  doctor      Doctor  @relation(fields: [doctorId], references: [id], onDelete: Restrict)
+  registrador Usuario @relation("ExcepcionRegistradaPor", fields: [registradoPor], references: [id], onDelete: Restrict)
+
+  @@index([doctorId, fecha], map: "idx_excepciones_doctor_fecha")
+  @@map("excepciones_horario")
+}
+
+// ---------- REPROGRAMACION ----------
+
+/// Tramite de reprogramacion (RN-12, RF-11, RF-12).
+///
+/// El paciente SOLICITA en linea; recepcion coordina con el odontologo y
+/// EJECUTA. Son dos actos de personas distintas separados en el tiempo, asi que
+/// necesitan una fila donde esperar: sin ella la solicitud seria una llamada
+/// telefonica sin rastro, y RN-12 pide explicitamente que el tramite sea
+/// trazable.
+///
+/// Objetos solo en SQL:
+///   idx_solicitud_reprog_una_pendiente  UNIQUE PARCIAL (cita_id) WHERE
+///       estado = 'PENDIENTE'. Un paciente que pulsa dos veces generaria dos
+///       tramites y recepcion coordinaria dos veces el mismo cambio. Parcial
+///       porque puede haber varias resueltas por cita, hasta las dos
+///       reprogramaciones que permite RN-13.
+///   chk_resolucion_coherente            el estado y el rastro de quien
+///       resolvio no pueden contradecirse
+///   chk_cita_nueva_solo_si_aprobada     una rechazada con cita nueva seria un
+///       horario ocupado por un tramite denegado
+///   chk_cita_nueva_distinta
+model SolicitudReprogramacion {
+  id            String                        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  citaId        String                        @map("cita_id") @db.Uuid
+  solicitadoPor String                        @map("solicitado_por") @db.Uuid
+  motivo        String                        @db.VarChar(500)
+  estado        EstadoSolicitudReprogramacion @default(PENDIENTE)
+  resueltoPor   String?                       @map("resuelto_por") @db.Uuid
+
+  /// Cita creada al aprobar. Nula mientras el tramite siga abierto.
+  citaNuevaId String? @map("cita_nueva_id") @db.Uuid
+
+  observacion String?   @db.VarChar(500)
+  creadoEn    DateTime  @default(now()) @map("creado_en") @db.Timestamptz(6)
+  resueltoEn  DateTime? @map("resuelto_en") @db.Timestamptz(6)
+
+  cita        Cita     @relation("SolicitudSobreCita", fields: [citaId], references: [id], onDelete: Restrict)
+  solicitante Usuario  @relation("ReprogramacionSolicitadaPor", fields: [solicitadoPor], references: [id], onDelete: Restrict)
+  resolutor   Usuario? @relation("ReprogramacionResueltaPor", fields: [resueltoPor], references: [id], onDelete: Restrict)
+  citaNueva   Cita?    @relation("SolicitudProduceCita", fields: [citaNuevaId], references: [id], onDelete: Restrict)
+
+  @@map("solicitudes_reprogramacion")
+}
+
+// ---------- NOTIFICACIONES ----------
+
+/// Bandeja de salida de correo (RF-21 a RF-24). La peticion que confirma un pago
+/// no espera al servidor de correo: escribe aqui y responde. Un SMTP caido deja
+/// notificaciones PENDIENTES, no pagos sin registrar.
+///
+/// ESTA TABLA NO TIENE COLUMNA DE CUERPO, Y ES EL PUNTO CENTRAL DEL DISENO.
+///
+/// RN-16 establece que el diagnostico no viaja por correo: el mensaje lleva un
+/// aviso de disponibilidad con enlace, y el contenido clinico se consulta
+/// autenticado dentro del portal, donde el cifrado, el canal seguro y el control
+/// de acceso conservan su efecto. Si existiera una columna `cuerpo`, la regla
+/// dependeria de que cada programador recuerde no escribir el diagnostico en
+/// ella, y bastaria un caso de uso descuidado para enviar por un canal en claro
+/// lo que se cifro en reposo.
+///
+/// Al no haber donde escribirlo, el contenido se deriva del `tipo` mediante
+/// plantillas fijas en la aplicacion. Meter un diagnostico en un correo no es
+/// algo prohibido: es algo inexpresable. Misma tecnica que ya protege al
+/// clasificador de triaje, donde el enum cerrado hace inexpresable un
+/// diagnostico (ASVS V13.2.1).
+///
+/// Objetos solo en SQL:
+///   idx_notificaciones_un_recordatorio_por_cita  UNIQUE PARCIAL. RN-15 exige
+///       un unico recordatorio por cita. El barrido que los emite es
+///       periodico; si dos ejecuciones se solapan —reinicio, despliegue, un
+///       cron duplicado— ambas verian la misma cita pendiente y el paciente
+///       recibiria dos correos. El indice hace que la segunda insercion falle
+///       en vez de duplicar.
+///   idx_notificaciones_despacho  PARCIAL WHERE estado = 'PENDIENTE'
+///   chk_enviada_con_fecha        ENVIADA <=> enviada_en IS NOT NULL
+model Notificacion {
+  id   String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tipo TipoNotificacion
+
+  /// RN-21: el RESPONSABLE del paciente, nunca el paciente sin cuenta. Se
+  /// resuelve al crear la fila y se congela aqui, para que un cambio de tutor
+  /// posterior no reescriba a quien se aviso en su momento.
+  destinatarioId String @map("destinatario_id") @db.Uuid
+  emailDestino   String @map("email_destino") @db.Citext
+
+  citaId         String?            @map("cita_id") @db.Uuid
+  estado         EstadoNotificacion @default(PENDIENTE)
+  programadaPara DateTime           @default(now()) @map("programada_para") @db.Timestamptz(6)
+  intentos       Int                @default(0) @db.SmallInt
+  enviadaEn      DateTime?          @map("enviada_en") @db.Timestamptz(6)
+  ultimoError    String?            @map("ultimo_error") @db.VarChar(500)
+  creadoEn       DateTime           @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  /// CASCADE desde 20261011180000: es una cola de envio, no un registro. Un aviso
+  /// de una cita o de un usuario que ya no existen no se puede componer.
+  destinatario Usuario @relation("NotificacionDestinatario", fields: [destinatarioId], references: [id], onDelete: Cascade)
+  cita         Cita?   @relation(fields: [citaId], references: [id], onDelete: Cascade)
+
+  /// `uq_notificaciones_recordatorio_por_cita` es UNICO y PARCIAL
+  /// (cita_id WHERE tipo = 'RECORDATORIO_CITA'): un recordatorio por cita aunque
+  /// el cron se repita. Prisma no modela indices parciales: vive solo en la
+  /// migracion SQL.
+  @@index([destinatarioId, creadoEn(sort: Desc)], map: "idx_notificaciones_destinatario")
+  @@map("notificaciones")
+}
+
+// ---------- IDEMPOTENCIA ----------
+
+/// "El doble clic no genera doble pago" (RN-07, RNF-07).
+///
+/// El mecanismo es la PRIMARY KEY, no una consulta previa. El caso de uso
+/// INSERTA primero: si la insercion pasa, es la primera vez y procede; si choca
+/// contra la clave (SQLSTATE 23505), la operacion ya ocurrio y se devuelve el
+/// `recursoId` guardado. Un SELECT previo seguido de un INSERT tendria entre
+/// ambos la ventana por la que entra justamente el segundo clic.
+///
+/// La clave se compone con la operacion: la misma cadena enviada a dos
+/// endpoints distintos son dos intenciones distintas, y un unico espacio de
+/// claves haria que la segunda se descartara como repeticion de la primera.
+model ClaveIdempotencia {
+  clave     String @db.VarChar(120)
+  operacion String @db.VarChar(80)
+  usuarioId String @map("usuario_id") @db.Uuid
+
+  /// Recurso que produjo la primera ejecucion. Es lo que se devuelve al
+  /// detectar la repeticion, para que el reenvio obtenga la misma respuesta.
+  recursoId String? @map("recurso_id") @db.Uuid
+
+  creadoEn DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  usuario Usuario @relation(fields: [usuarioId], references: [id], onDelete: Restrict)
+
+  @@id([operacion, clave])
+  @@index([creadoEn], map: "idx_claves_idempotencia_antiguedad")
+  @@map("claves_idempotencia")
+}
+
+// ---------- REEMBOLSOS ----------
+
+/// Autorizacion de reembolso (RN-08, RN-10, RF-15, RF-16).
+///
+/// Segregacion de funciones: el odontologo AUTORIZA, recepcion o superadmin
+/// EJECUTA. Dos personas, dos momentos, ambos auditados. Mismo criterio que
+/// separa quien aprueba un gasto de quien lo paga, y existe porque el reembolso
+/// es la unica salida de dinero del sistema.
+///
+/// Esta tabla NO mueve dinero. El movimiento vive donde siempre: un asiento en
+/// `transacciones_financieras`, que es inmutable. Aqui se guarda la decision y
+/// el enlace al asiento que la materializo.
+///
+/// Objetos solo en SQL:
+///   chk_segregacion_autoriza_ejecuta  autorizado_por <> ejecutado_por. RN-10
+///       en el motor: quien puede firmar su propia salida de caja no esta
+///       sujeto a control alguno, y es la clase de regla que no puede quedarse
+///       solo en el caso de uso.
+///   chk_ejecutada_con_asiento         EJECUTADA exige autorizacion, ejecutor y
+///       transaccion. El estado sin asiento seria dinero que consta devuelto y
+///       no aparece en el libro.
+///   chk_autorizacion_coherente / chk_ejecucion_coherente
+///   idx_reembolso_uno_vivo_por_cita   UNIQUE PARCIAL WHERE estado IN
+///       ('PENDIENTE','AUTORIZADA'). Tras una denegacion se puede volver a
+///       solicitar, asi que las denegadas no cuentan.
+model AutorizacionReembolso {
+  id         String                      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  citaId     String                      @map("cita_id") @db.Uuid
+  pacienteId String                      @map("paciente_id") @db.Uuid
+  monto      Decimal                     @db.Decimal(10, 2)
+  motivo     String                      @db.VarChar(500)
+  estado     EstadoAutorizacionReembolso @default(PENDIENTE)
+
+  solicitadoPor String @map("solicitado_por") @db.Uuid
+
+  /// Usuario del ODONTOLOGO que autoriza (RN-10).
+  autorizadoPor String?   @map("autorizado_por") @db.Uuid
+  autorizadoEn  DateTime? @map("autorizado_en") @db.Timestamptz(6)
+
+  /// Recepcion o superadmin. Nunca el mismo que autorizo.
+  ejecutadoPor String?   @map("ejecutado_por") @db.Uuid
+  ejecutadoEn  DateTime? @map("ejecutado_en") @db.Timestamptz(6)
+
+  /// Asiento del libro inmutable que materializo la devolucion.
+  transaccionId String? @map("transaccion_id") @db.Uuid
+
+  creadoEn DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+
+  cita        Cita                   @relation(fields: [citaId], references: [id], onDelete: Restrict)
+  paciente    Paciente               @relation(fields: [pacienteId], references: [id], onDelete: Restrict)
+  solicitante Usuario                @relation("ReembolsoSolicitadoPor", fields: [solicitadoPor], references: [id], onDelete: Restrict)
+  autorizador Usuario?               @relation("ReembolsoAutorizadoPor", fields: [autorizadoPor], references: [id], onDelete: Restrict)
+  ejecutor    Usuario?               @relation("ReembolsoEjecutadoPor", fields: [ejecutadoPor], references: [id], onDelete: Restrict)
+  transaccion TransaccionFinanciera? @relation(fields: [transaccionId], references: [id], onDelete: Restrict)
+
+  @@index([pacienteId, creadoEn(sort: Desc)], map: "idx_reembolso_paciente")
+  @@map("autorizaciones_reembolso")
+}
+
+// ---------- CONTENIDO DEL PORTAL ----------
+
+/// Servicio que la clinica publica en su portal informativo (mini-CMS).
+///
+/// ES LA PRIMERA TABLA DEL SISTEMA SIN NINGUNA CLAVE FORANEA, y la ausencia es
+/// la decision de diseno: un servicio del portal NO es una entidad clinica. No
+/// pertenece a un doctor, no se agenda y no se cobra. Es texto e imagen que
+/// recepcion mantiene para que el visitante entienda que se ofrece.
+///
+/// POR QUE NO REUTILIZA `tipos_tratamiento`, que seria la tentacion obvia: ese
+/// catalogo es operativo —decide la duracion de una franja y el importe de un
+/// cobro— y pertenece a UN odontologo. El portal habla de «Ortodoncia» como
+/// especialidad de la clinica, no del tratamiento «Brackets metalicos, 90 min,
+/// 750 Bs» de un profesional concreto. Mezclarlos ataria el texto publicitario
+/// a la estructura de precios: cambiar una descripcion del portal exigiria
+/// tocar la tabla de la que cuelgan citas y presupuestos.
+///
+/// SIN `creadoPor` NI AUDITORIA, a diferencia del resto de escrituras del
+/// sistema. Tampoco es olvido: este contenido no es un dato personal ni un acto
+/// clinico, y el historial de quien cambio un texto promocional no tiene valor
+/// probatorio. Anadir el campo sugeriria una trazabilidad que no se necesita.
+model ServicioPortal {
+  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+
+  titulo String @db.VarChar(120)
+
+  /// Lo que se lee en la tarjeta. Corto a proposito: la tarjeta tiene un tamano
+  /// fijo en la rejilla y un texto largo la rompe o se corta a media frase.
+  descripcionCorta String @map("descripcion_corta") @db.VarChar(280)
+
+  /// Lo que se lee en la ventana modal. TEXT y no VARCHAR: aqui no hay limite
+  /// de diseno que imponer, porque el modal crece y hace scroll.
+  descripcionLarga String @map("descripcion_larga") @db.Text
+
+  /// Ruta PUBLICA de la imagen servida por el backend, p. ej.
+  /// `/uploads/servicios/<uuid>.webp`. Se guarda la RUTA y no el binario:
+  /// un BYTEA obligaria a que cada visita al portal pasara por Node y por el
+  /// motor para pintar una imagen que no cambia nunca. Nullable porque un
+  /// servicio puede publicarse antes de tener foto.
+  imagenUrl String? @map("imagen_url") @db.VarChar(300)
+
+  /// Posicion en la rejilla del portal. SMALLINT con DEFAULT 0.
+  ///
+  /// NO ES UNICO a proposito: forzarlo convertiria reordenar dos tarjetas en una
+  /// transaccion con un valor temporal para esquivar la colision. Con empates
+  /// permitidos, el desempate lo hace `titulo` y reordenar es un UPDATE.
+  orden Int @default(0) @db.SmallInt
+
+  /// Despublicar en vez de borrar. Un servicio retirado deja de aparecer en el
+  /// portal pero conserva su texto y su imagen, de modo que volver a ofrecerlo
+  /// no obliga a reescribirlo.
+  activo Boolean @default(true)
+
+  creadoEn      DateTime @default(now()) @map("creado_en") @db.Timestamptz(6)
+  actualizadoEn DateTime @updatedAt @map("actualizado_en") @db.Timestamptz(6)
+
+  /// El indice que sirve la consulta del portal: filtra por `activo` y ordena
+  /// por `orden` y `titulo` en una sola pasada, sin ordenacion en memoria.
+  @@index([activo, orden, titulo], map: "idx_servicios_portal_vitrina")
+  @@map("servicios_portal")
+}
+
+// ---------- CONFIGURACION DEL SISTEMA ----------
+
+/// Ajustes globales de la clinica que cambia el personal sin recompilar nada.
+///
+/// CLAVE-VALOR, con la lista de claves CERRADA por un CHECK en la migracion
+/// (`chk_configuracion_clave_conocida`). Hoy hay una sola: `QR_DE_COBRO`, la ruta
+/// de la imagen del QR bancario que el portal muestra para pagar el adelanto.
+/// Una clave nueva es una migracion, y eso es deliberado: cada ajuste lleva su
+/// propio CHECK sobre el valor.
+///
+/// SIN COLUMNA DE AUTOR: quien cambio el QR, y cual habia antes, queda en
+/// `auditoria_logs` (accion `QR_DE_COBRO_REEMPLAZADO`), que es append-only. Aqui
+/// solo vive el valor vigente.
+///
+/// Objetos que Prisma NO expresa y viven solo en la migracion SQL:
+///   chk_configuracion_clave_conocida   clave IN ('QR_DE_COBRO')
+///   chk_configuracion_qr_es_local      el QR es una ruta de /uploads/sistema/
+model ConfiguracionSistema {
+  clave         String   @id @db.VarChar(60)
+  valor         String   @db.VarChar(300)
+  actualizadoEn DateTime @default(now()) @updatedAt @map("actualizado_en") @db.Timestamptz(6)
+
+  @@map("configuracion_sistema")
+}
+
+// ---------- BANDEJA DE AVISOS EN LA APP ----------
+
+/// La campanita: un aviso por DESTINATARIO, persistido.
+///
+/// POR QUE EXISTE APARTE DE `notificaciones`: aquella es la cola de CORREOS, con
+/// un tipo por plantilla y un unico destinatario por fila. Esta es la bandeja de
+/// la aplicacion, y tiene que sobrevivir a que el usuario no estuviera conectado
+/// cuando ocurrio el hecho (antes los avisos viajaban solo por SSE y se perdian).
+///
+/// UNA FILA POR PERSONA, tambien para los avisos «a recepcion»: se reparte entre
+/// las recepcionistas activas al crearlo. Asi cada una marca leido lo suyo.
+///
+/// `cita_id` SIN CLAVE FORANEA a proposito: el aviso es historia, no debe
+/// impedir borrar una cita ni arrastrarse con ella. Al borrar el usuario, en
+/// cambio, su bandeja se va con el (CASCADE): no es de nadie mas.
+///
+/// Indice parcial idx_avisos_no_leidos (WHERE leido_en IS NULL) solo en SQL.
+model AvisoEnApp {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  usuarioId String    @map("usuario_id") @db.Uuid
+  tipo      String    @db.VarChar(40)
+  titulo    String    @db.VarChar(150)
+  mensaje   String    @db.VarChar(400)
+  citaId    String?   @map("cita_id") @db.Uuid
+  creadoEn  DateTime  @default(now()) @map("creado_en") @db.Timestamptz(6)
+  leidoEn   DateTime? @map("leido_en") @db.Timestamptz(6)
+
+  usuario Usuario @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+
+  @@index([usuarioId, creadoEn(sort: Desc)], map: "idx_avisos_usuario_fecha")
+  @@map("avisos_en_app")
+}
+
+model AltaPacientePendiente {
+  id               String   @id @db.Uuid
+  email            String   @db.Citext
+  passwordHash     String?  @map("password_hash")
+  googleSubject    String?  @map("google_subject")
+  nombreCompleto   String?  @map("nombre_completo") @db.VarChar(200)
+  fechaNacimiento  DateTime? @map("fecha_nacimiento") @db.Date
+  telefonoContacto String?  @map("telefono_contacto") @db.VarChar(20)
+  expiraEn         DateTime @map("expira_en") @db.Timestamptz(6)
+
+  @@index([expiraEn])
+  @@map("altas_pacientes_pendientes")
+}
