@@ -1,10 +1,14 @@
-# Duo Dent
+# DuoDent
 
-Plataforma web para gestionar las citas y la atención odontológica de la clínica Duo Dent. La API usa NestJS y Prisma, el portal usa Next.js y los datos se almacenan en PostgreSQL.
+**DESARROLLO DE UN SISTEMA WEB CON PRETRIAJE ODONTOLÓGICO Y AGENDAMIENTO AUTOMÁTICO DE CITAS ASISTIDO PARA LA CLÍNICA DENTAL “DUODENT”**
+
+**Alvaro Gustavo Torrez** · Ingeniería de Sistemas · Universidad Salesiana de Bolivia
+
+Sistema web para gestionar citas, realizar el pretriaje odontológico virtual y registrar la atención en la clínica dental Duo Dent. La API usa NestJS y Prisma, el portal usa Next.js y los datos se almacenan en PostgreSQL.
 
 | Rol | Funciones |
 | --- | --- |
-| Paciente | Reserva una cita, completa el pretriaje odontológico, consulta el estado de la reserva y solicita una reprogramación. |
+| Paciente | Reserva citas, completa el pretriaje odontológico, consulta el estado de sus reservas y solicita reprogramaciones. |
 | Recepción | Registra pacientes, agenda citas presenciales, verifica el adelanto pagado por QR y gestiona las solicitudes de reprogramación. |
 | Odontólogo | Consulta su agenda y los antecedentes del pretriaje, registra la atención y actualiza la ficha clínica y el odontograma. |
 
@@ -12,9 +16,9 @@ Plataforma web para gestionar las citas y la atención odontológica de la clín
 
 - Node.js 24 con npm.
 - PostgreSQL 17 con `psql` y las extensiones `pgcrypto`, `citext` y `btree_gist` disponibles. Las migraciones crean las extensiones.
-- Git para clonar el repositorio. Después de clonar, abre la carpeta que contiene `backend` y `frontend`.
+- Git para clonar el repositorio.
 
-Los ejemplos usan Windows PowerShell. En Linux o macOS usa `npm`, `cd` y `cp` en lugar de `npm.cmd`, `Set-Location` y `Copy-Item`. Las llamadas a npm y Node usan el mismo nombre de script en ambos entornos.
+Abre la carpeta raíz, que contiene `backend` y `frontend`. Los ejemplos usan PowerShell en Windows.
 
 ## 1. Preparar la base de demostración
 
@@ -24,7 +28,7 @@ Desde una terminal, con PostgreSQL iniciado, entra como administrador. Si tu ins
 psql -h 127.0.0.1 -p 5432 -U postgres -d postgres
 ```
 
-Dentro de `psql`, crea un rol local y una base vacía. `\password` pide una clave interactiva para el rol. Si el rol ya existe, conserva sus credenciales y crea solo la base que falte.
+Dentro de `psql`, crea un rol local y una base vacía. `\password` pide escribir dos veces la misma contraseña y oculta los caracteres mientras escribes. Si el rol ya existe, conserva sus credenciales y crea solo la base que falte.
 
 ```sql
 CREATE ROLE duodent_app LOGIN;
@@ -35,15 +39,16 @@ CREATE DATABASE duodent_demo OWNER duodent_app;
 
 ## 2. Configurar y levantar el backend
 
-Desde la raíz del proyecto:
+Desde la raíz del proyecto, copia la configuración de ejemplo y genera dos claves diferentes.
 
 ```powershell
 Set-Location backend
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ```
 
-Edita `backend/.env` y completa los valores siguientes. Si la contraseña de PostgreSQL incluye caracteres reservados en una URL, codifícalos en `DATABASE_URL`.
+Edita `backend/.env`. Usa la contraseña de PostgreSQL en `TU_CLAVE` y asigna una clave generada a cada variable de seguridad según la tabla. Si la contraseña de PostgreSQL incluye caracteres reservados en una URL, codifícalos en `DATABASE_URL`.
 
 | Variable | Valor para la demostración |
 | --- | --- |
@@ -90,15 +95,16 @@ Abre [http://localhost:3001/login](http://localhost:3001/login). Usa el mismo ho
 | Recepción | `recepcion@duodent.test` | [Agenda de recepción](http://localhost:3001/recepcion/agenda) |
 | Odontólogo | `odontologo@duodent.test` | [Agenda del odontólogo](http://localhost:3001/odontologo/agenda) |
 
-El script también crea un odontólogo con horario de lunes a viernes y una consulta de 30 minutos para probar la agenda. Usa ventanas o perfiles de navegador separados si necesitas mantener abiertas las tres sesiones al mismo tiempo.
+El script también crea un odontólogo con horario de lunes a viernes y una consulta de 30 minutos para probar la agenda. Usa perfiles de navegador separados si necesitas mantener abiertas las tres sesiones al mismo tiempo.
 
-1. **Paciente.** Reserva un horario futuro disponible en la consulta de demostración y completa el pretriaje si quieres probar ese flujo.
-2. **Recepción.** Localiza la reserva, revisa su estado y verifica el adelanto con datos ficticios. Para visualizar un QR en el portal, carga una imagen de prueba desde recepción. Para probar un cambio de fecha, envía primero la solicitud desde el portal del paciente.
-3. **Odontólogo.** Abre la cita en la agenda, revisa el antecedente de pretriaje cuando esté disponible y registra la atención en la ficha clínica.
+### Escenario de demostración
 
-Para probar el alta real por correo, configura `SMTP_HOST`, `SMTP_PORT`, `SMTP_USUARIO`, `SMTP_CONTRASENA` y `CORREO_REMITENTE`. Los accesos de demostración están creados antes del inicio de sesión y se pueden usar sin SMTP. Las integraciones de Gemini, Google y Facebook se configuran por separado en `backend/.env`.
+Usa la cuenta de paciente, la consulta de demostración y un horario futuro disponible. Anota la fecha, la hora y el odontólogo de la reserva.
 
-Las pruebas unitarias se ejecutan con `npm.cmd test` desde cada módulo. El backend también tiene `npm.cmd run test:e2e`. Para esa suite usa una base separada llamada `duodent_test`, aplica las migraciones a esa base y configura `backend/.env.test` con sus propios valores.
+1. **Paciente.** Selecciona la consulta de demostración, elige un horario disponible y envía la reserva.
+2. **Recepción.** Abre la agenda y encuentra la cita por la fecha y el odontólogo seleccionados.
+3. **Odontólogo.** Abre tu agenda y comprueba que la cita figura en el horario reservado.
+
 
 ## 5. Desplegar en una máquina con dominio y HTTPS
 
@@ -122,10 +128,40 @@ npm.cmd run build
 npm.cmd run start -- --hostname 127.0.0.1 --port 3001
 ```
 
-**Acceso web.** Apunta el DNS del dominio a la máquina y configura el proxy inverso con HTTPS. En este proyecto las cookies de autenticación usan el atributo `Secure` en producción. Configura el firewall para que el público pueda acceder solo al proxy y deja PostgreSQL y la API en acceso interno. Guarda este bloque en un archivo Caddyfile en la máquina donde instalaste Caddy:
+**Acceso web.** Apunta el DNS del dominio a la máquina y configura el proxy inverso con HTTPS. En este proyecto las cookies de autenticación usan el atributo `Secure` en producción. Configura el firewall para que el público pueda acceder solo al proxy y deja PostgreSQL y la API en acceso interno. Instala Caddy en la máquina y guarda el siguiente bloque en su archivo `Caddyfile`.
 
 ```caddyfile
 dent.example.com {
     reverse_proxy 127.0.0.1:3001
 }
 ```
+
+## Capturas del prototipo
+
+La cita de demostración del viernes 4 de diciembre de 2026 a las 10:30 aparece en «Mis citas» y en los avisos de recepción y odontología.
+
+### Paciente
+
+**Reserva y adelanto del 30 %**
+
+![Pantalla de reserva con el adelanto del 30 % pendiente de confirmación](docs/capturas/01-paciente.png)
+
+**Mis citas pendientes de pago**
+
+![Listado de citas pendientes de pago en el portal del paciente](docs/capturas/02-paciente.png)
+
+### Recepción
+
+**Avisos de nuevas reservas**
+
+![Panel de recepción con avisos de reservas pendientes de pago](docs/capturas/03-recepcion.png)
+
+**Agendamiento presencial**
+
+![Formulario de recepción para seleccionar paciente, consulta y horario](docs/capturas/04-recepcion.png)
+
+### Odontólogo
+
+**Aviso de pretriaje de urgencia alta**
+
+![Panel del odontólogo con un aviso de pretriaje de urgencia alta y acceso al antecedente en la agenda](docs/capturas/05-odontologo.png)
