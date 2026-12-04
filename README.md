@@ -1,6 +1,6 @@
 # DuoDent
 
-**DESARROLLO DE UN SISTEMA WEB CON PRETRIAJE ODONTOLÓGICO Y AGENDAMIENTO AUTOMÁTICO DE CITAS ASISTIDO PARA LA CLÍNICA DENTAL “DUODENT”**
+**DESARROLLO DE UN SISTEMA WEB CON PRETRIAJE ODONTOLÓGICO Y AGENDAMIENTO DE CITAS PARA LA CLÍNICA DENTAL**
 
 **Alvaro Gustavo Torrez** · Ingeniería de Sistemas · Universidad Salesiana de Bolivia
 
@@ -97,44 +97,6 @@ Abre [http://localhost:3001/login](http://localhost:3001/login). Usa el mismo ho
 
 El script también crea un odontólogo con horario de lunes a viernes y una consulta de 30 minutos para probar la agenda. Usa perfiles de navegador separados si necesitas mantener abiertas las tres sesiones al mismo tiempo.
 
-### Escenario de demostración
-
-Usa la cuenta de paciente, la consulta de demostración y un horario futuro disponible. Anota la fecha, la hora y el odontólogo de la reserva.
-
-1. **Paciente.** Selecciona la consulta de demostración, elige un horario disponible y envía la reserva.
-2. **Recepción.** Abre la agenda y encuentra la cita por la fecha y el odontólogo seleccionados.
-3. **Odontólogo.** Abre tu agenda y comprueba que la cita figura en el horario reservado.
-
-
-## 5. Desplegar en una máquina con dominio y HTTPS
-
-Estos pasos suponen que PostgreSQL, la API y el frontend están en una misma máquina. Copia o clona el repositorio e instala Node.js y PostgreSQL. Crea una base propia para el despliegue y configura `backend/.env` con `NODE_ENV=production`, `DATABASE_URL`, claves persistentes, `PORT=3000` y `URL_PUBLICA_FRONTEND=https://dent.example.com`. Cambia `dent.example.com` por el dominio real. Conserva la clave de cifrado que corresponde a la base si estás migrando datos existentes. Si habilitas Google o Facebook, configura sus URLs de retorno con el dominio HTTPS.
-
-**Backend.** En la carpeta `backend`, aplica las migraciones al entorno de despliegue y ejecuta el servidor compilado.
-
-```powershell
-npm.cmd ci --include=dev
-npm.cmd run prisma:generate
-npm.cmd run prisma:migrate:deploy
-npm.cmd run build
-npm.cmd run start:prod
-```
-
-**Frontend.** En la carpeta `frontend`, crea `.env.local` con `BACKEND_URL=http://127.0.0.1:3000` antes de compilar. La dirección del backend queda incorporada a los rewrites en el build. Si cambia, recompila el frontend.
-
-```powershell
-npm.cmd ci --include=dev
-npm.cmd run build
-npm.cmd run start -- --hostname 127.0.0.1 --port 3001
-```
-
-**Acceso web.** Apunta el DNS del dominio a la máquina y configura el proxy inverso con HTTPS. En este proyecto las cookies de autenticación usan el atributo `Secure` en producción. Configura el firewall para que el público pueda acceder solo al proxy y deja PostgreSQL y la API en acceso interno. Instala Caddy en la máquina y guarda el siguiente bloque en su archivo `Caddyfile`.
-
-```caddyfile
-dent.example.com {
-    reverse_proxy 127.0.0.1:3001
-}
-```
 
 ## Capturas del prototipo
 
